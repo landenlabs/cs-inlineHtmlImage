@@ -16,3 +16,7 @@ obj/
 .obj
 .exe
 
+
+# Local secrets / notes
+notes.txt
+*.pfx
