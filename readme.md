@@ -7,7 +7,7 @@ Please read [documentation on website](https://landenlabs.com/cs-inlinehtmlimage
 
 ## Download / install
 
-Releases are built by GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) from version tags (`v1.9.0`, ...).
+Releases are built by GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) from version tags (`v6.12.05`, ...).
 Each [release](https://github.com/landenlabs/cs-inlineHtmlImage/releases) has:
 
 * `InlineHtmlImages-<ver>-win-x64.zip` / `-win-arm64.zip`: a self-contained single `InlineHtmlImages.exe`, no .NET install needed.
@@ -26,7 +26,7 @@ dotnet publish InlineHtmlImages/InlineHtmlImages.csproj -c Release -r win-x64 -p
 pwsh packaging/smoke-test.ps1 -Exe publish/win-x64/InlineHtmlImages.exe
 ```
 
-To cut a release: `git tag v1.9.0` and `git push origin v1.9.0`.
+To cut a release: `git tag v6.12.05` and `git push origin v6.12.05`.
 To sign the MSIX with your own certificate, add repo secrets `MSIX_CERTIFICATE` (base64 of the .pfx) and
 `MSIX_CERTIFICATE_PASSWORD`, and set repo variable `MSIX_PUBLISHER` to the certificate subject (ex `CN=LanDen Labs`).
 
@@ -99,7 +99,7 @@ A full description of the data encoding syntax and supported browsers can be fou
 
 Here is a sample of **InlineHtmlImages**'s help banner:
 
-> InlineHtmlImages v1.3
+> InlineHtmlImages v6.12.05
 > 
 > Des:  Convert image references to inlined base64 images 
 > Options:

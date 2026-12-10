@@ -16,7 +16,9 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
 
     <!-- Version: override from CI with -p:Version=x.y.z -->
-    <Version>1.9.0</Version>
+    <Version>6.12.05</Version>
+    <!-- Banner shows this exact string, without the "+commit" suffix the SDK appends. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Product>InlineHtmlImages</Product>
     <AssemblyTitle>Inline Html Images</AssemblyTitle>
     <Description>Convert external HTML img ref to/from inlined images</Description>

@@ -1,4 +1,4 @@
-﻿using System.Buffers;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -355,9 +355,11 @@ internal sealed partial class ConvertHtml
 
     private static readonly Lazy<string> Title = new(() =>
     {
-        Version version = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0);
+        Assembly assembly = Assembly.GetExecutingAssembly();
+        string version = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+            ?? assembly.GetName().Version?.ToString(3) ?? "?";
         string build = GetBuildDate() is { } dt ? dt.ToString("d") : "unknown";
-        return $"%0eInlineHtmlImages v{version.Major}.{version.Minor}\n Build:%0f  {build}\n %0eAuthor:%0f Dennis Lang\n %0eWeb:%0f    landenlabs.com";
+        return $"%0eInlineHtmlImages v{version}\n Build:%0f  {build}\n %0eAuthor:%0f Dennis Lang\n %0eWeb:%0f    landenlabs.com";
     });
 
     /// <summary>

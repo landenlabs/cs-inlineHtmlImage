@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag like v1.9.0 to build and publish a GitHub Release with:
+# Push a tag like v6.12.05 to build and publish a GitHub Release with:
 #   InlineHtmlImages-<ver>-win-x64.zip / -win-arm64.zip   self-contained single-file exe
 #   InlineHtmlImages-<ver>-x64.msix   / -arm64.msix       MSIX installer (adds "InlineHtmlImages" command)
 #   InlineHtmlImages-signing.cer                          only when self-signed (see below)
@@ -46,7 +46,7 @@ jobs:
             $base = ($proj.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ } | Select-Object -First 1)
             $version = "$base.$env:GITHUB_RUN_NUMBER"
           }
-          if ($version -notmatch '^\d+\.\d+(\.\d+){0,2}([-+].*)?$') { throw "Bad version '$version' (tag must look like v1.9.0)" }
+          if ($version -notmatch '^\d+\.\d+(\.\d+){0,2}([-+].*)?$') { throw "Bad version '$version' (tag must look like v6.12.05)" }
           "version=$version" >> $env:GITHUB_OUTPUT
           Write-Host "Version $version"
 

@@ -2,7 +2,7 @@
 <!--
   MSIX manifest for the InlineHtmlImages console tool.
   The release workflow replaces the $(...) tokens:
-    $(Version)      4-part version, ex 1.9.0.0
+    $(Version)      4-part version, ex 6.12.5.0
     $(Arch)         x64 | arm64
     $(Publisher)    must exactly match the signing certificate Subject, ex CN=LanDen Labs
   Installing adds an "InlineHtmlImages" command (app execution alias) to every console.
