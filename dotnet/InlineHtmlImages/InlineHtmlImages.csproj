@@ -15,8 +15,8 @@
     <!-- Lets the project compile (not run) on macOS/Linux dev machines and CI. -->
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
 
-    <!-- Version: override from CI with -p:Version=x.y.z -->
-    <Version>6.12.05</Version>
+    <!-- Version: shared by every port, from ../../VERSION (CI can override with -p:Version=x.y.z) -->
+    <Version>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)../../VERSION').Trim())</Version>
     <!-- Banner shows this exact string, without the "+commit" suffix the SDK appends. -->
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Product>InlineHtmlImages</Product>

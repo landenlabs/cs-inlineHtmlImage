@@ -3,7 +3,7 @@
 @rem Build a self-contained single-file Release exe and copy it to %bindir%
 @rem Requires the .NET 10 SDK (dotnet on PATH).
 
-call ..\dev-setup.bat
+call ..\..\dev-setup.bat
 
 set prog=InlineHtmlImages
 set pubdir=%prog%\publish\win-x64

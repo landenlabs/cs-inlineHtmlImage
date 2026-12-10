@@ -5,28 +5,53 @@ inlineHtmlImages
 Please read [documentation on website](https://landenlabs.com/cs-inlinehtmlimages/inlinehtmlimages.html) for latest notes.
 
 
+## Ports
+
+The same tool in three languages, one folder each. All share `VERSION`, `test.zip` and `tests/smoke-test.sh`:
+
+| Folder | Language | Image library | Runs on |
+|---|---|---|---|
+| [`dotnet/`](dotnet) | C# / .NET 10 | System.Drawing (GDI+) | Windows |
+| [`kotlin/`](kotlin) | Kotlin / JVM 17+ | javax.imageio | Windows, macOS, Linux |
+| [`swift/`](swift) | Swift 6 | ImageIO / CoreGraphics | macOS 13+ |
+
+Output is equivalent, not byte identical: each image library encodes differently, so the
+"smallest format" chosen for an image can differ between ports.
+
 ## Download / install
 
-Releases are built by GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) from version tags (`v6.12.05`, ...).
+Releases are built by GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) from version tags (`v6.12.10`, ...).
 Each [release](https://github.com/landenlabs/cs-inlineHtmlImage/releases) has:
 
-* `InlineHtmlImages-<ver>-win-x64.zip` / `-win-arm64.zip`: a self-contained single `InlineHtmlImages.exe`, no .NET install needed.
-* `InlineHtmlImages-<ver>-x64.msix` / `-arm64.msix`: an MSIX installer that adds an `InlineHtmlImages` command to every console.
+* `InlineHtmlImages-<ver>-win-x64.zip` / `-win-arm64.zip`: .NET, a self-contained single `InlineHtmlImages.exe`, no .NET install needed.
+* `InlineHtmlImages-<ver>-x64.msix` / `-arm64.msix`: .NET MSIX installer that adds an `InlineHtmlImages` command to every console.
   If the release also has `InlineHtmlImages-signing.cer`, the package is self-signed, so trust the certificate first from an admin PowerShell:
   `Import-Certificate -FilePath InlineHtmlImages-signing.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople`
+* `InlineHtmlImages-<ver>-kotlin-jvm.zip`: Kotlin, any OS with Java 17+. Run `bin/inlinehtmlimages`.
+* `InlineHtmlImages-<ver>-macos-universal.tar.gz`: Swift, native macOS binary. It isn't notarized, so after extracting run
+  `xattr -d com.apple.quarantine inlinehtmlimages`.
+
+On macOS and Linux, quote wildcards so the shell doesn't expand them: `inlinehtmlimages -toB64 -in '*.png' -out '*.b64'`.
+Options start with `-` (or `--`); the Windows-style `/option` is only accepted on Windows.
 
 ## Build
 
-Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download). The tool uses System.Drawing (GDI+), so it runs on Windows only
-(it still compiles on macOS/Linux).
-
 ```
-dotnet build InlineHtmlImages/InlineHtmlImages.csproj -c Release
-dotnet publish InlineHtmlImages/InlineHtmlImages.csproj -c Release -r win-x64 -p:PublishSingleFile=true -o publish/win-x64
-pwsh packaging/smoke-test.ps1 -Exe publish/win-x64/InlineHtmlImages.exe
+# .NET (Windows to run, compiles anywhere), needs the .NET 10 SDK
+dotnet publish dotnet/InlineHtmlImages/InlineHtmlImages.csproj -c Release -r win-x64 -p:PublishSingleFile=true -o publish/win-x64
+tests/smoke-test.sh publish/win-x64/InlineHtmlImages.exe
+
+# Kotlin, needs JDK 17+
+(cd kotlin && ./gradlew test installDist)
+tests/smoke-test.sh kotlin/build/install/inlinehtmlimages/bin/inlinehtmlimages
+
+# Swift (macOS), needs Xcode 16+ / Swift 6
+(cd swift && swift test && swift build -c release)
+tests/smoke-test.sh swift/.build/release/inlinehtmlimages
 ```
 
-To cut a release: `git tag v6.12.05` and `git push origin v6.12.05`.
+To cut a release, update `VERSION` (and `appVersion` in `swift/Sources/InlineHtmlImagesCore/Version.swift`; a unit test checks they match),
+then `git tag v6.12.10` and `git push origin v6.12.10`. The release workflow fails if the tag doesn't match `VERSION`.
 To sign the MSIX with your own certificate, add repo secrets `MSIX_CERTIFICATE` (base64 of the .pfx) and
 `MSIX_CERTIFICATE_PASSWORD`, and set repo variable `MSIX_PUBLISHER` to the certificate subject (ex `CN=LanDen Labs`).
 
@@ -99,7 +124,7 @@ A full description of the data encoding syntax and supported browsers can be fou
 
 Here is a sample of **InlineHtmlImages**'s help banner:
 
-> InlineHtmlImages v6.12.05
+> InlineHtmlImages v6.12.10
 > 
 > Des:  Convert image references to inlined base64 images 
 > Options:

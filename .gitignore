@@ -26,3 +26,15 @@ bin/
 **/bin/
 publish/
 *.msix
+
+# Kotlin / Gradle
+kotlin/build/
+kotlin/.gradle/
+kotlin/.kotlin/
+
+# Swift
+swift/.build/
+swift/.swiftpm/
+
+# IDE
+.idea/

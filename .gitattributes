@@ -1,0 +1,8 @@
+# Shell scripts must keep LF endings, even on Windows checkouts (CI runs them with bash).
+*.sh        text eol=lf
+gradlew     text eol=lf
+*.bat       text eol=crlf
+*.zip       binary
+*.png       binary
+*.ico       binary
+*.jar       binary

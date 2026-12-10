@@ -3,8 +3,8 @@
   Package a published InlineHtmlImages folder as an MSIX and optionally sign it.
 
 .EXAMPLE
-  dotnet publish InlineHtmlImages\InlineHtmlImages.csproj -c Release -r win-x64 -p:PublishSingleFile=true -o publish\win-x64
-  .\packaging\build-msix.ps1 -PublishDir publish\win-x64 -Version 6.12.05 -Arch x64 -OutFile InlineHtmlImages-x64.msix `
+  dotnet publish dotnet\InlineHtmlImages\InlineHtmlImages.csproj -c Release -r win-x64 -p:PublishSingleFile=true -o publish\win-x64
+  .\dotnet\packaging\build-msix.ps1 -PublishDir publish\win-x64 -Version 6.12.10 -Arch x64 -OutFile InlineHtmlImages-x64.msix `
       -Publisher "CN=LanDen Labs" -PfxPath my.pfx -PfxPassword secret
 #>
 [CmdletBinding()]
@@ -31,7 +31,7 @@ function Find-SdkTool([string] $name) {
     return $tool.FullName
 }
 
-# MSIX needs a 4-part numeric version: 6.12.05 -> 6.12.5.0, 6.12 -> 6.12.0.0
+# MSIX needs a 4-part numeric version: 6.12.10 -> 6.12.10.0, 6.12 -> 6.12.0.0
 $numeric = ($Version -split '[-+]')[0]
 $parts = @($numeric.Split('.') | ForEach-Object { [int]$_ })
 while ($parts.Count -lt 4) { $parts += 0 }
