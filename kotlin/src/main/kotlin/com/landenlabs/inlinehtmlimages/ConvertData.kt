@@ -28,9 +28,10 @@ object ConvertData {
         val template = if ('*' in outFilePat) outFilePat else "$outFilePat*"
         val addExt = '.' !in template.substringAfterLast('/').substringAfterLast('\\')
 
-        val inPat = Path.of(inFilePat)
-        val inDir = inPat.parent ?: Path.of(".")
-        val glob = inPat.fileName?.toString() ?: "*"
+        // Split the pattern as a string: '*' and '?' are not legal in a Windows Path.
+        val sep = maxOf(inFilePat.lastIndexOf('/'), inFilePat.lastIndexOf('\\'))
+        val inDir = if (sep >= 0) Path.of(inFilePat.substring(0, sep + 1)) else Path.of(".")
+        val glob = inFilePat.substring(sep + 1).ifEmpty { "*" }
 
         val inFiles = try {
             Files.newDirectoryStream(inDir, glob).use { stream -> stream.filter { Files.isRegularFile(it) }.sorted() }

@@ -176,12 +176,15 @@ class ConvertRoundTripTest {
         assertFalse(html.contains("photo.jpg\""))
     }
 
+    /** Wildcard path as a string; Path.resolve("*") is illegal on Windows. */
+    private fun pat(name: String) = dir.toString() + java.io.File.separator + name
+
     @Test
     fun base64FileRoundTrip() {
         val src = dir.resolve("alpha.png")
-        assertEquals(0, ConvertData.b64Convert(src.toString(), dir.resolve("*.b64").toString(), true))
-        assertEquals(0, ConvertData.b64Convert(dir.resolve("alpha.b64").toString(), dir.resolve("copy-*.png").toString(), false))
+        assertEquals(0, ConvertData.b64Convert(src.toString(), pat("*.b64"), true))
+        assertEquals(0, ConvertData.b64Convert(dir.resolve("alpha.b64").toString(), pat("copy-*.png"), false))
         assertContentEquals(Files.readAllBytes(src), Files.readAllBytes(dir.resolve("copy-alpha.png")))
-        assertEquals(1, ConvertData.b64Convert(dir.resolve("nothing*.xyz").toString(), dir.resolve("*").toString(), true))
+        assertEquals(1, ConvertData.b64Convert(pat("nothing*.xyz"), pat("*"), true))
     }
 }
