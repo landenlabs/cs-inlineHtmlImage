@@ -1,39 +1,35 @@
 @echo off
 
-@rem TODO - use drive env in script below
- 
+@rem Build a self-contained single-file Release exe and copy it to %bindir%
+@rem Requires the .NET 10 SDK (dotnet on PATH).
+
 call ..\dev-setup.bat
 
 set prog=InlineHtmlImages
+set pubdir=%prog%\publish\win-x64
 
-@echo ---- Clean Release %prog% 
-cd %prog%
-lldu -sum obj bin 
-rmdir /s obj  2> nul
-rmdir /s bin  2> nul
-@rem "%msbuild%" "%prog%.sln"  -t:Clean
-cd ..
+@echo ---- Clean Release %prog%
+rmdir /s /q %prog%\obj  2> nul
+rmdir /s /q %prog%\bin  2> nul
+rmdir /s /q %pubdir%    2> nul
 
 @echo.
-@echo ---- Build Release %prog% 
-"%msbuild%" "%prog%.sln" -p:Configuration="Release";Platform=x64 -verbosity:minimal  -detailedSummary:True
+@echo ---- Build Release %prog%
+dotnet publish %prog%\%prog%.csproj -c Release -r win-x64 -p:PublishSingleFile=true -o %pubdir% -v:minimal
 
 @echo.
-@echo ---- Build done 
-set binbuilt=%prog%\bin\x64\Release\%prog%.exe
+@echo ---- Build done
+set binbuilt=%pubdir%\%prog%.exe
 if not exist "%binbuilt%" (
    echo Failed to build %binbuilt%
-   ld -hp %prog%\bin\x64\Release
    goto _end
 )
- 
+
 @echo ---- Copy Release to %bindir%
-copy  "%binbuilt%" %bindir%\%prog%.exe
-ld -hp   "%binbuilt%" %bindir%\%prog%.exe
+copy "%binbuilt%" %bindir%\%prog%.exe
+ld -hp "%binbuilt%" %bindir%\%prog%.exe
 
 @rem play happy tone
-rundll32.exe cmdext.dll,MessageBeepStub
 rundll32 user32.dll,MessageBeep
- 
+
 :_end
- 

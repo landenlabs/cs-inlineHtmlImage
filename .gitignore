@@ -20,3 +20,9 @@ obj/
 # Local secrets / notes
 notes.txt
 *.pfx
+
+# Build output
+bin/
+**/bin/
+publish/
+*.msix

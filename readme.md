@@ -5,6 +5,31 @@ inlineHtmlImages
 Please read [documentation on website](https://landenlabs.com/cs-inlinehtmlimages/inlinehtmlimages.html) for latest notes.
 
 
+## Download / install
+
+Releases are built by GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) from version tags (`v1.9.0`, ...).
+Each [release](https://github.com/landenlabs/cs-inlineHtmlImage/releases) has:
+
+* `InlineHtmlImages-<ver>-win-x64.zip` / `-win-arm64.zip`: a self-contained single `InlineHtmlImages.exe`, no .NET install needed.
+* `InlineHtmlImages-<ver>-x64.msix` / `-arm64.msix`: an MSIX installer that adds an `InlineHtmlImages` command to every console.
+  If the release also has `InlineHtmlImages-signing.cer`, the package is self-signed, so trust the certificate first from an admin PowerShell:
+  `Import-Certificate -FilePath InlineHtmlImages-signing.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople`
+
+## Build
+
+Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download). The tool uses System.Drawing (GDI+), so it runs on Windows only
+(it still compiles on macOS/Linux).
+
+```
+dotnet build InlineHtmlImages/InlineHtmlImages.csproj -c Release
+dotnet publish InlineHtmlImages/InlineHtmlImages.csproj -c Release -r win-x64 -p:PublishSingleFile=true -o publish/win-x64
+pwsh packaging/smoke-test.ps1 -Exe publish/win-x64/InlineHtmlImages.exe
+```
+
+To cut a release: `git tag v1.9.0` and `git push origin v1.9.0`.
+To sign the MSIX with your own certificate, add repo secrets `MSIX_CERTIFICATE` (base64 of the .pfx) and
+`MSIX_CERTIFICATE_PASSWORD`, and set repo variable `MSIX_PUBLISHER` to the certificate subject (ex `CN=LanDen Labs`).
+
 ## Author / credits
 
 Author:

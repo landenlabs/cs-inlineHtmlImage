@@ -1,0 +1,48 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- System.Drawing (GDI+) is Windows-only on .NET 7+, so target the Windows TFM. -->
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Platforms>AnyCPU;x64;x86</Platforms>
+    <RootNamespace>InlineHtmlImages_NS</RootNamespace>
+    <AssemblyName>InlineHtmlImages</AssemblyName>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <ApplicationIcon>landenlabs.ico</ApplicationIcon>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- Lets the project compile (not run) on macOS/Linux dev machines and CI. -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+
+    <!-- Version: override from CI with -p:Version=x.y.z -->
+    <Version>1.9.0</Version>
+    <Product>InlineHtmlImages</Product>
+    <AssemblyTitle>Inline Html Images</AssemblyTitle>
+    <Description>Convert external HTML img ref to/from inlined images</Description>
+    <Company>LanDen Labs - Dennis Lang</Company>
+    <Copyright>Copyright © LanDen Labs 2009-2026</Copyright>
+    <NeutralLanguage>en</NeutralLanguage>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+
+  <!-- Release publish settings (used by install.bat and the GitHub release workflow). -->
+  <PropertyGroup Condition="'$(PublishSingleFile)' == 'true'">
+    <SelfContained>true</SelfContained>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.Drawing.Common" Version="10.0.16" />
+  </ItemGroup>
+
+  <!-- Build date shown in the banner (replaces the old Windows-only BuildDate.txt pre-build event). -->
+  <ItemGroup>
+    <AssemblyMetadata Include="BuildDate" Value="$([System.DateTime]::UtcNow.ToString('yyyy-MM-dd'))" />
+  </ItemGroup>
+
+</Project>

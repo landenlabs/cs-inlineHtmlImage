@@ -1,908 +1,688 @@
-﻿using System;
-using System.IO;
+﻿using System.Buffers;
+using System.Collections.Concurrent;
 using System.Drawing;
-using System.Text.RegularExpressions;
-using System.Reflection;
-using System.Drawing.Imaging;
-using System.Collections.Generic;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Globalization;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 
+namespace InlineHtmlImages_NS;
 
-namespace InlineHtmlImages_NS
+/// <summary>
+/// ConvertHtml - main class to encode (embed) and decode (extract) images to/from Html.
+///
+/// Author: Dennis Lang - 2014
+/// https://landenlabs.com/
+///
+/// This file is part of InlineHtmlImages.
+///
+/// InlineHtmlImages is free software: you can redistribute it and/or modify
+/// it under the terms of the GNU General Public License as published by
+/// the Free Software Foundation, either version 3 of the License, or
+/// (at your option) any later version.
+///
+/// InlineHtmlImages is distributed in the hope that it will be useful,
+/// but WITHOUT ANY WARRANTY; without even the implied warranty of
+/// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+/// GNU General Public License for more details.
+///
+/// The GNU General Public License: <http://www.gnu.org/licenses/>.
+/// </summary>
+internal sealed partial class ConvertHtml
 {
-    /// <summary>
-    /// ConvertHtml - main class to encode (embed) and decode (extract) images to/from Html.
-    /// 
-    /// Author: Dennis Lang - 2014
-    /// https://landenlabs.com/
-    ///
-    /// This file is part of InlineHtmlImages.
-    ///
-    /// InlineHtmlImages is free software: you can redistribute it and/or modify
-    /// it under the terms of the GNU General Public License as published by
-    /// the Free Software Foundation, either version 3 of the License, or
-    /// (at your option) any later version.
-    ///
-    /// InlineHtmlImages is distributed in the hope that it will be useful,
-    /// but WITHOUT ANY WARRANTY; without even the implied warranty of
-    /// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    /// GNU General Public License for more details.
-    ///
-    /// The GNU General Public License: <http://www.gnu.org/licenses/>.
+    [GeneratedRegex("(<img [^>]+|image: *url[^)]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex ImagePat();
 
-    /// </summary>
-    class ConvertHtml
+    [GeneratedRegex("src=(\"[^\"]+\"|'[^']+'| *[^ ]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex ImageSrcPat();
+
+    [GeneratedRegex("alt=(\"[^\"]+\"|'[^']+'| *[^ ]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex ImageAltPat();
+
+    [GeneratedRegex("width=(\"[^\"]+\"|'[^']+'| *[^ ]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex ImageWidthPat();
+
+    [GeneratedRegex("height=(\"[^\"]+\"|'[^']+'| *[^ ]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex ImageHeightPat();
+
+    [GeneratedRegex(@"url\(([^)]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex ImageUrlPat();
+
+    public bool OkayToOverwrite { get; set; }
+
+    /// <summary>Max worker threads used to load/optimize images while embedding.</summary>
+    public int MaxThreads { get; set; } = Environment.ProcessorCount;
+
+    #region ---- Html image reference parsing ----
+
+    private enum RefKind { Img, Url }
+
+    /// <summary>One image reference found in the html, either &lt;img src=...&gt; or image: url(...)</summary>
+    private sealed record ImageRef(RefKind Kind, int ValueStart, int ValueLength, string Data, string Alt, int Width, int Height)
     {
-        Regex imagePat = new Regex("(<img [^>]+|image: *url[^)]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-        Regex imageSrcPat = new Regex("src=(\"[^\"]+\"|'[^']+'| *[^ ]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-        Regex imageAltPat = new Regex("alt=(\"[^\"]+\"|'[^']+'| *[^ ]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-        Regex imageWidthPat = new Regex("width=(\"[^\"]+\"|'[^']+'| *[^ ]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-        Regex imageHeightPat = new Regex("height=(\"[^\"]+\"|'[^']+'| *[^ ]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-        Regex imageUrlPat = new Regex(@"url\(([^)]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        public int ValueEnd => ValueStart + ValueLength;
+        public bool IsData => Data.StartsWith("data", StringComparison.OrdinalIgnoreCase);
+    }
 
-        public ConvertHtml()
+    private static string GetMatch(Match? match) =>
+        match is { Success: true } ? match.Groups[1].Value.Trim().Trim('"', '\'').Trim() : string.Empty;
+
+    private static IEnumerable<ImageRef> FindImageRefs(string text)
+    {
+        foreach (Match tag in ImagePat().Matches(text))
         {
-            okayToOverwrite = false;
+            string imgStr = tag.Value;
+            switch (char.ToLowerInvariant(imgStr[0]))
+            {
+                case 'i':   // background-image: url(foo.png);
+                {
+                    Match value = ImageUrlPat().Match(imgStr);
+                    if (value.Success)
+                        yield return new ImageRef(RefKind.Url, tag.Index + value.Index, value.Length, GetMatch(value), "", 0, 0);
+                    break;
+                }
+                case '<':   // <img src="foo.png">
+                {
+                    Match value = ImageSrcPat().Match(imgStr);
+                    if (value.Success)
+                    {
+                        _ = int.TryParse(GetMatch(ImageWidthPat().Match(imgStr)), out int width);
+                        _ = int.TryParse(GetMatch(ImageHeightPat().Match(imgStr)), out int height);
+                        yield return new ImageRef(RefKind.Img, tag.Index + value.Index, value.Length, GetMatch(value),
+                            GetMatch(ImageAltPat().Match(imgStr)), width, height);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Resolve an image reference relative to the html file directory.
+    /// Falls back to the URL-decoded name (ex: my%20image.png).
+    /// </summary>
+    private static string? ResolveImagePath(string baseDir, string imageRef)
+    {
+        if (imageRef.Length == 0 || imageRef.Contains("://"))
+            return null;
+        try
+        {
+            string path = Path.GetFullPath(Path.Combine(baseDir, imageRef));
+            if (File.Exists(path))
+                return path;
+
+            string unescaped = Uri.UnescapeDataString(imageRef);
+            if (unescaped != imageRef)
+            {
+                path = Path.GetFullPath(Path.Combine(baseDir, unescaped));
+                if (File.Exists(path))
+                    return path;
+            }
+        }
+        catch (ArgumentException) { }   // invalid path characters
+        return null;
+    }
+
+    /// <summary>Split "data:image/png;base64,xxxx" into header and base64 payload.</summary>
+    private static bool TrySplitDataUri(string data, out string header, out string base64)
+    {
+        int comma = data.IndexOf(',');
+        if (comma < 0 || data.IndexOf(";base64", 0, comma, StringComparison.OrdinalIgnoreCase) < 0)
+        {
+            header = base64 = string.Empty;
+            return false;
+        }
+        header = data[..comma];
+        base64 = data[(comma + 1)..];   // Convert.FromBase64String ignores embedded whitespace / newlines.
+        return true;
+    }
+
+    #endregion
+
+    #region ---- Image helpers ----
+
+    private const string Dim3Fmt = "Dim:{0,6:N0} x {1,5:N0} x {2,2:N0}";
+    private const string Dim2Fmt = "Dim:{0,6:N0} x {1,5:N0}     ";
+
+    private static string GetImageDimStr(int width, int height, int depth) =>
+        depth != 0 ? string.Format(Dim3Fmt, width, height, depth) : string.Format(Dim2Fmt, width, height);
+
+    private static string GetImageDimStr(Image image) =>
+        GetImageDimStr(image.Width, image.Height, Image.GetPixelFormatSize(image.PixelFormat));
+
+    private static bool HasAlphaFlag(Image image) => (image.Flags & (int)ImageFlags.HasAlpha) != 0;
+
+    private static int Base64Length(long byteCount) => checked((int)((byteCount + 2) / 3 * 4));
+
+    private static Image LoadImage(string path) => Image.FromFile(path, useEmbeddedColorManagement: true);
+
+    /// <summary>Decode base64 data into an image. The caller must dispose the result.</summary>
+    private static Image Base64ToImage(string base64)
+    {
+        byte[] bytes = Convert.FromBase64String(base64);
+        // GDI+ needs the stream for the life of the image. A MemoryStream owns no unmanaged
+        // resources, so it is simply collected along with the image once that is disposed.
+        return Image.FromStream(new MemoryStream(bytes, writable: false), useEmbeddedColorManagement: true);
+    }
+
+    private static byte[] Encode(Image image, ImageFormat format)
+    {
+        using var ms = new MemoryStream();
+        image.Save(ms, format);
+        return ms.ToArray();
+    }
+
+    /// <summary>Return image file type (extension) from ImageFormat, or null if not a supported output format.</summary>
+    private static string? GetImageType(ImageFormat imageFormat) => imageFormat.Guid switch
+    {
+        var g when g == ImageFormat.Bmp.Guid => "bmp",
+        var g when g == ImageFormat.Jpeg.Guid => "jpg",
+        var g when g == ImageFormat.Png.Guid => "png",
+        var g when g == ImageFormat.Gif.Guid => "gif",
+        var g when g == ImageFormat.Tiff.Guid => "tiff",
+        var g when g == ImageFormat.Wmf.Guid => "wmf",
+        _ => null,
+    };
+
+    /// <summary>Return MIME subtype for data URI, ex image/jpeg.</summary>
+    private static string GetMimeSubtype(ImageFormat imageFormat) => GetImageType(imageFormat) switch
+    {
+        "jpg" => "jpeg",
+        "wmf" => "x-wmf",
+        null => "png",
+        var t => t,
+    };
+
+    /// <summary>Formats GDI+ can encode; anything else (MemoryBmp, Icon, Emf, ...) saves as Png.</summary>
+    private static ImageFormat ToSaveFormat(ImageFormat format) =>
+        GetImageType(format) is null || format.Guid == ImageFormat.Wmf.Guid ? ImageFormat.Png : format;
+
+    /// <summary>
+    /// Compute image size which fits in max dimensions while keeping aspect ratio.
+    /// </summary>
+    private static Size ResizeKeepAspect(Size current, int maxWidth, int maxHeight)
+    {
+        double width = current.Width;
+        double height = current.Height;
+        if (maxWidth > 0 && width > maxWidth)
+        {
+            height *= maxWidth / width;
+            width = maxWidth;
+        }
+        if (maxHeight > 0 && height > maxHeight)
+        {
+            width *= maxHeight / height;
+            height = maxHeight;
+        }
+        return new Size(Math.Max(1, (int)Math.Round(width)), Math.Max(1, (int)Math.Round(height)));
+    }
+
+    /// <summary>
+    /// Return true if any pixel has transparent alpha (!= 255).
+    /// Uses LockBits and scans one row at a time (GetPixel is ~100x slower).
+    /// </summary>
+    private static bool HasTransparentPixel(Image image)
+    {
+        Bitmap? owned = image is Bitmap ? null : new Bitmap(image);
+        Bitmap bmp = owned ?? (Bitmap)image;
+        try
+        {
+            var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+            BitmapData data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            int rowBytes = bmp.Width * 4;
+            byte[] row = ArrayPool<byte>.Shared.Rent(rowBytes);
+            try
+            {
+                for (int y = 0; y < data.Height; y++)
+                {
+                    Marshal.Copy(data.Scan0 + (nint)y * data.Stride, row, 0, rowBytes);
+                    ReadOnlySpan<uint> pixels = MemoryMarshal.Cast<byte, uint>(row.AsSpan(0, rowBytes));
+                    foreach (uint argb in pixels)
+                    {
+                        if (argb < 0xFF000000u)     // alpha is the high byte (BGRA little endian)
+                            return true;
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(row);
+                bmp.UnlockBits(data);
+            }
+            return false;
+        }
+        finally
+        {
+            owned?.Dispose();
+        }
+    }
+
+    private static Bitmap ResizeImage(Image src, Size newSize)
+    {
+        var newImage = new Bitmap(newSize.Width, newSize.Height, PixelFormat.Format32bppArgb);
+        try
+        {
+            using Graphics graphic = Graphics.FromImage(newImage);
+            graphic.Clear(Color.Transparent);
+            graphic.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            graphic.SmoothingMode = SmoothingMode.HighQuality;
+            graphic.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            graphic.CompositingQuality = CompositingQuality.HighQuality;
+            graphic.DrawImage(src, 0, 0, newSize.Width, newSize.Height);
+            return newImage;
+        }
+        catch
+        {
+            newImage.Dispose();
+            throw;
+        }
+    }
+
+    private readonly record struct EncodeKey(string Path, int MaxWidth, int MaxHeight);
+
+    private sealed record EncodedImage(string Base64, string FileType, string MimeSubtype, string DimStr);
+
+    /// <summary>
+    /// Load image, optionally resize it, and pick the smallest encoding (jpg, png, gif).
+    /// Thread safe - every GDI+ object used is local to the call.
+    /// </summary>
+    private static EncodedImage EncodeImageFile(EncodeKey key, bool optimizeImage)
+    {
+        using Image src = LoadImage(key.Path);
+        ImageFormat srcFmt = src.RawFormat;
+        bool hasAlpha = HasAlphaFlag(src) && HasTransparentPixel(src);
+
+        Bitmap? resized = null;
+        if (key.MaxWidth + key.MaxHeight != 0)
+        {
+            Size newSize = ResizeKeepAspect(src.Size, key.MaxWidth, key.MaxHeight);
+            if ((long)newSize.Width * newSize.Height < (long)src.Width * src.Height)
+                resized = ResizeImage(src, newSize);
         }
 
-        public bool okayToOverwrite
+        using (resized)
         {
-            get;
-            set;
-        }
+            Image work = resized ?? src;
+            ImageFormat bestFmt = ToSaveFormat(optimizeImage ? srcFmt : work.RawFormat);
+            byte[] best = Encode(work, bestFmt);
 
-        private void ThrowIfExists(string outFile)
-        {
-            if (!okayToOverwrite && File.Exists(outFile))
-                throw new IOException(string.Format("{0} already exists", outFile));
+            if (optimizeImage)
+            {
+                ImageFormat workFmt = work.RawFormat;
+                List<ImageFormat> candidates = [];
+                if (!hasAlpha && workFmt.Guid != ImageFormat.Jpeg.Guid)
+                    candidates.Add(ImageFormat.Jpeg);
+                if (workFmt.Guid != ImageFormat.Png.Guid)
+                    candidates.Add(ImageFormat.Png);
+                if (!hasAlpha && workFmt.Guid != ImageFormat.Gif.Guid)
+                    candidates.Add(ImageFormat.Gif);
+
+                foreach (ImageFormat fmt in candidates)
+                {
+                    if (fmt.Guid == bestFmt.Guid)
+                        continue;
+                    byte[] bytes = Encode(work, fmt);
+                    if (Base64Length(bytes.Length) < Base64Length(best.Length))
+                    {
+                        best = bytes;
+                        bestFmt = fmt;
+                    }
+                }
+            }
+
+            return new EncodedImage(Convert.ToBase64String(best), GetImageType(bestFmt) ?? "png",
+                GetMimeSubtype(bestFmt), GetImageDimStr(work));
         }
-        private TextWriter CreateWriter(string outFile)
+    }
+
+    #endregion
+
+    #region ---- Title / misc ----
+
+    /// <summary>
+    /// Return build (compile) date from the BuildDate assembly metadata set in the csproj.
+    /// </summary>
+    private static DateTime? GetBuildDate()
+    {
+        string? value = Assembly.GetExecutingAssembly()
+            .GetCustomAttributes<AssemblyMetadataAttribute>()
+            .FirstOrDefault(a => a.Key == "BuildDate")?.Value;
+        return DateTime.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt)
+            ? dt : null;
+    }
+
+    private static readonly Lazy<string> Title = new(() =>
+    {
+        Version version = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0);
+        string build = GetBuildDate() is { } dt ? dt.ToString("d") : "unknown";
+        return $"%0eInlineHtmlImages v{version.Major}.{version.Minor}\n Build:%0f  {build}\n %0eAuthor:%0f Dennis Lang\n %0eWeb:%0f    landenlabs.com";
+    });
+
+    /// <summary>
+    /// Return Program Title banner.
+    /// </summary>
+    public static string GetTitle() => Title.Value;
+
+    /// <summary>
+    /// Return true if str matches any of the patterns in matchList.
+    /// Patterns are file globs (* and ?), multiple patterns separated by '|'.
+    /// A pattern matches either the full reference or its file name.
+    /// </summary>
+    private static bool Matches(string str, IReadOnlyList<Regex> matchList)
+    {
+        if (matchList.Count == 0)
+            return false;
+        string fileName = Path.GetFileName(str);
+        return matchList.Any(re => re.IsMatch(str) || re.IsMatch(fileName));
+    }
+
+    private static List<Regex> BuildExcludeList(IEnumerable<string>? patterns) =>
+        patterns is null ? [] :
+        [
+            .. patterns
+                .SelectMany(p => p.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                .Select(glob => new Regex("^" + Regex.Escape(glob).Replace(@"\*", ".*").Replace(@"\?", ".") + "$",
+                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+        ];
+
+    private void ThrowIfExists(string outFile)
+    {
+        if (!OkayToOverwrite && File.Exists(outFile))
+            throw new IOException($"{outFile} already exists");
+    }
+
+    /// <summary>
+    /// Write output to a temp file next to outFile and move it into place only on success,
+    /// so a failure never leaves a truncated output file (and in == out with -ok is safe).
+    /// </summary>
+    private void WriteOutput(string outFile, Action<TextWriter> write)
+    {
+        string fullOut = Path.GetFullPath(outFile);
+        ThrowIfExists(fullOut);
+        string tmpFile = fullOut + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
+        try
         {
+            using (var writer = new StreamWriter(tmpFile, append: false))
+            {
+                write(writer);
+            }
+            File.Move(tmpFile, fullOut, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tmpFile))
+                File.Delete(tmpFile);
+        }
+    }
+
+    private static void ReportError(Exception ex) => ConWriter.ColorizeLine("%0c" + ConWriter.Esc(ex.Message) + "%0f");
+
+    #endregion
+
+    /// <summary>
+    /// EncodeImagesInHTML - method to encode (embed) images in HTML.
+    /// Change img and background-image from referencing an external image
+    /// to using an encoded base64 data stream.
+    ///
+    /// Change:
+    ///      &lt;img alt="Layout.png" src="Layout.png"&gt;
+    ///      background-image: url("bg512.png");
+    /// To:
+    ///      &lt;img alt="Layout.png" src="data:image/png;base64,
+    ///      iVBORw0KGgoAAAANSUhEUgAAAyoAAAItCAMAAADhZX75AAAAAXNSR0IArs4c6QAAAARnQU1BAACx
+    ///      ...
+    ///      Ay+c0HNURhcv/v/HlI9ftYoZ9wAAAABJRU5ErkJggg=="&gt;
+    ///      background-image: url("data:image/png;base64,xxxxxxx==");
+    ///
+    /// Distinct images are loaded and optimized in parallel; an image referenced
+    /// several times (same size) is only processed once.
+    /// </summary>
+    /// <returns>0 on success, 1 on any error.</returns>
+    public int EncodeImagesInHTML(string inFile, string outFile, IEnumerable<string>? excludeList, bool addAlt, bool optimizeImage)
+    {
+        ConWriter.ColorizeLine("\n\n" + GetTitle() + "\n Encode\n");
+        try
+        {
+            string text = File.ReadAllText(inFile);
+            ThrowIfExists(outFile);     // fail fast, before doing any image work
+            string baseDir = Path.GetDirectoryName(Path.GetFullPath(inFile))!;
+            List<Regex> excludes = BuildExcludeList(excludeList);
+            List<ImageRef> refs = [.. FindImageRefs(text).Where(r => !r.IsData)];
+
+            // Pass 1 - classify each reference.
+            var keys = new EncodeKey?[refs.Count];
+            for (int idx = 0; idx < refs.Count; idx++)
+            {
+                ImageRef r = refs[idx];
+                if (Matches(r.Data, excludes))
+                    continue;
+                if (ResolveImagePath(baseDir, r.Data) is { } path)
+                    keys[idx] = new EncodeKey(path, r.Width, r.Height);
+            }
+
+            // Pass 2 - load / resize / optimize distinct images in parallel.
+            // Failures are captured and reported in document order in pass 3.
+            var results = new ConcurrentDictionary<EncodeKey, (EncodedImage? Image, Exception? Error)>();
+            Parallel.ForEach(
+                keys.OfType<EncodeKey>().Distinct(),
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, MaxThreads) },
+                key =>
+                {
+                    try { results[key] = (EncodeImageFile(key, optimizeImage), null); }
+                    catch (Exception ex) { results[key] = (null, ex); }
+                });
+
+            // Pass 3 - write the html, in document order.
+            int imageB64SizeTotal = 0, imageCnt = 0, errorCnt = 0;
+            WriteOutput(outFile, writer =>
+            {
+                int lastPos = 0;
+                for (int idx = 0; idx < refs.Count; idx++)
+                {
+                    ImageRef r = refs[idx];
+                    if (keys[idx] is not { } key)
+                    {
+                        Console.WriteLine((Matches(r.Data, excludes) ? "Image excluded:" : "Image missing:") + r.Data);
+                        continue;
+                    }
+
+                    if (results[key] is not (EncodedImage img, _))
+                    {
+                        errorCnt++;
+                        ConWriter.ColorizeLine($"%0c{ConWriter.Esc(r.Data)}: {ConWriter.Esc(results[key].Error?.Message)}%0f");
+                        continue;
+                    }
+
+                    Console.WriteLine($"  {img.DimStr}  {img.Base64.Length,9:N0} {img.FileType} {r.Data}");
+                    imageB64SizeTotal += img.Base64.Length;
+                    imageCnt++;
+
+                    writer.Write(text.AsSpan(lastPos, r.ValueStart - lastPos));
+                    if (r.Kind == RefKind.Img)
+                    {
+                        writer.Write($"src=\"data:image/{img.MimeSubtype};base64,\n");
+                        writer.Write(img.Base64);
+                        writer.Write(addAlt && string.IsNullOrEmpty(r.Alt) ? $"\" alt='{Path.GetFileName(r.Data)}' " : "\" ");
+                    }
+                    else
+                    {
+                        writer.Write($"url(\"data:image/{img.MimeSubtype};base64,");
+                        writer.Write(img.Base64);
+                        writer.Write("\" ");
+                    }
+                    lastPos = r.ValueEnd;
+                }
+                writer.Write(text.AsSpan(lastPos));
+            });
+
+            ConWriter.ColorizeLine($"%0eEncoded #Images:{imageCnt:N0}   #Base64Bytes:{imageB64SizeTotal:N0} %0f");
+            return errorCnt == 0 ? 0 : 1;
+        }
+        catch (Exception ex)
+        {
+            ReportError(ex);
+            return 1;
+        }
+    }
+
+    /// <summary>
+    /// ExtractImagesInHTML - method to decode (extract) encoded images from HTML.
+    /// Change img and background-image base64 data streams back to external
+    /// image references. Images are written as cnvimageNNN.png next to the output html.
+    ///
+    /// Change:
+    ///      &lt;img alt="Layout.png" src="data:image/png;base64,xxx...xxx=="&gt;
+    ///  or  background-image: url("data:image/png;base64,xxxxxxx==");
+    /// To:
+    ///      &lt;img alt="Layout.png" src="cnvimage100.png"&gt;
+    ///  or  background-image: url("cnvimage101.png");
+    /// </summary>
+    /// <returns>0 on success, 1 on any error.</returns>
+    public int ExtractImagesInHTML(string inFile, string outFile)
+    {
+        ConWriter.ColorizeLine("\n\n" + GetTitle() + "\n Extract\n");
+        try
+        {
+            string text = File.ReadAllText(inFile);
             ThrowIfExists(outFile);
-            return File.CreateText(outFile);
-        }
-
-        /// <summary>
-        /// Implement HasFlag - only available in .Net 4.0
-        /// </summary>
-        /// <param name="eValue"></param>
-        /// <param name="testValue"></param>
-        /// <returns></returns>
-        static private bool HasFlag(Enum eValue, Enum testValue)
-        {
-            int iValue = (int)Convert.ChangeType(eValue, eValue.GetTypeCode());
-            int iTest = (int)Convert.ChangeType(testValue, testValue.GetTypeCode());
-            return (iValue & iTest) != 0;
-        }
-
-        /// <summary>
-        /// Return image depth 8=has Alpha, 0=no alpha
-        /// </summary>
-        /// <param name="image"></param>
-        /// <returns></returns>
-        private static int GetImageDepth(Image image)
-        {
-#if NET45
-            // Define NET45 in Build property page if you are able to build .NET 4.5
-            return Image.GetPixelFormatSize(image.PixelFormat);
-#else
-            var flags = (ImageFlags)image.Flags;
-            // bool hasAlpha = flags.HasFlag(ImageFlags.HasAlpha); // .NET 4.0
-            bool hasAlpha = HasFlag(flags, ImageFlags.HasAlpha);
-            return hasAlpha ? 8 : 0;    // Guess alpha encoded in 8bits.
-#endif
-        }
-
-        const string dim3fmt = "Dim:{0,6:N0} x {1,5:N0} x {2,2:N0}";
-        const string dim2fmt = "Dim:{0,6:N0} x {1,5:N0}     ";
-        private static string GetImageDimStr(Image image)
-        {
-            int depth = GetImageDepth(image);
-            if (depth != 0)
-                return string.Format(dim3fmt, image.Width, image.Height, depth);
-            else
-                return string.Format(dim2fmt, image.Width, image.Height);
-        }
-        private static string GetImageDimStr(ImageInfo imageInfo)
-        {
-            if (imageInfo.depth != 0)
-                return string.Format(dim3fmt, imageInfo.width, imageInfo.height, imageInfo.depth);
-            else
-                return string.Format(dim2fmt, imageInfo.width, imageInfo.height);
-        }
-
-        private static string GetMatch(Match match, int idx) 
-        {
-            return (match != null && match.Groups.Count > idx) ?
-                match.Groups[idx].Value.Trim().Replace("'", "").Replace("\"", "") : string.Empty;
-        }               
-
-        struct ImageInfo
-        {
-            public override int GetHashCode()
-            {
-                return name.GetHashCode();
-            }
-            public override bool Equals(object obj)
-            {
-                if (obj == null || !(obj is ImageInfo))
-                    return false;
-                ImageInfo rhs = (ImageInfo)obj;
-                return name.Equals(rhs.name);
-            }
-
-
-            public string name;
-            public string fType;    // format type (png, gif, jpg, ...)
-            public string pType;    // pixel type
-            public int width, height, depth;
-            public int byteCnt;
-        };
-        struct ImageUse
-        {
-            public int width, height;
-        };
-
-        /// <summary>
-        /// Convert Image to base 64 encoding.
-        /// Following code to convert C# images found at:
-        /// http://www.dailycoding.com/Posts/convert_image_to_base64_string_and_base64_string_to_image.aspx
-        /// </summary>
-        /// <param name="image"></param>
-        /// <param name="format"></param>
-        /// <returns></returns>
-        private static string ImageToBase64(Image image, System.Drawing.Imaging.ImageFormat format)
-        {
-            using (MemoryStream ms = new MemoryStream())
-            {
-                // Convert Image to byte[]
-                if (GetImageType(format) == sUnknownImageType)
-                    format = ImageFormat.Png;
-#if true
-                image.Save(ms, format);
-#else
-                EncoderParameters encoderParameters = new EncoderParameters(1);
-                encoderParameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 0L);
-                ImageCodecInfo encoder =
-                    Array.Find(ImageCodecInfo.GetImageEncoders(), p => p.FormatID == format.Guid);
-                image.Save(ms, encoder, encoderParameters);
-#endif
-                byte[] imageBytes = ms.ToArray();
-
-                // Convert byte[] to Base64 String
-                string base64String = Convert.ToBase64String(imageBytes);
-                return base64String;
-            }
-        }
-
-        /// <summary>
-        /// Convert base 64 data back to an image.
-        /// </summary>
-        /// <param name="base64String"></param>
-        /// <returns></returns>
-        private static Image Base64ToImage(string base64String)
-        {
-            // Convert Base64 String to byte[]
-            byte[] imageBytes = Convert.FromBase64String(base64String);
-            MemoryStream ms = new MemoryStream(imageBytes, 0, imageBytes.Length);
-
-            // Convert byte[] to Image
-            ms.Write(imageBytes, 0, imageBytes.Length);
-            Image image = Image.FromStream(ms, true);
-            return image;
-        }
-
-        /// <summary>
-        /// Compute image size which fits in max dimensions while keeping aspect ratio.
-        /// </summary>
-        /// <param name="CurrentDimensions"></param>
-        /// <param name="maxWidth"></param>
-        /// <param name="maxHeight"></param>
-        /// <returns></returns>
-        private static Size ResizeKeepAspect(Size CurrentDimensions, int maxWidth, int maxHeight)
-        {
-            int newHeight = CurrentDimensions.Height;
-            int newWidth = CurrentDimensions.Width;
-            if (maxWidth > 0 && newWidth > maxWidth) //WidthResize
-            {
-                Decimal divider = Math.Abs((Decimal)newWidth / (Decimal)maxWidth);
-                newWidth = maxWidth;
-                newHeight = (int)Math.Round((Decimal)(newHeight / divider));
-            }
-            if (maxHeight > 0 && newHeight > maxHeight) //HeightResize
-            {
-                Decimal divider = Math.Abs((Decimal)newHeight / (Decimal)maxHeight);
-                newHeight = maxHeight;
-                newWidth = (int)Math.Round((Decimal)(newWidth / divider));
-            }
-            return new Size(newWidth, newHeight);
-        }
-
-        /// <summary>
-        /// Return true if any pixel has transparent alpha (!= 255)
-        /// </summary>
-        /// <param name="image"></param>
-        /// <returns></returns>
-        private static bool IsAlphaBitmap(Bitmap image)
-        {
-#if CAN_MARSHALL
-// Define CAN_MARSHALL in build propety page and enable unsafe build.
-
-            Rectangle rect = new Rectangle(Point.Empty, image.Size);
-            BitmapData bmpData = image.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-            byte[] Bytes = new byte[bmpData.Height * bmpData.Stride];
-            Marshal.Copy(bmpData.Scan0, Bytes, 0, Bytes.Length);
-            for (int p = 3; p < Bytes.Length; p += 4)
-            {
-                if (Bytes[p] != 255) 
-                    return true;
-            }
-#else
-            // Slower - safe - scan for apha pixel.
-            for (int i = 0; i < image.Width; i++)
-            {
-                for (int j = 0; j < image.Height; j++)
-                {
-                    var pixel = image.GetPixel(i, j);
-                    if (pixel.A != 255)
-                    {
-                        return true;
-                    }
-                }
-            }
-#endif
-            return false;
-        }
-
-        /// <summary>
-        /// Resize image and pick optimum file type (jpg, png, gif, ...)
-        /// </summary>
-        /// <param name="inImg"></param>
-        /// <param name="maxWidth"></param>
-        /// <param name="maxHeight"></param>
-        /// <param name="optImageFmt"></param>
-        /// <returns></returns>
-        private static Image ResizeAndOptimizeImage(Image inImg, int maxWidth, int maxHeight, ref ImageFormat optImageFmt)
-        {
-            ImageFormat inFmt = inImg.RawFormat;
-
-            // bool hasAlpha = Image.IsAlphaPixelFormat(inImg.PixelFormat);
-            var flags = (ImageFlags)inImg.Flags;
-            // bool hasAlpha = flags.HasFlag(ImageFlags.HasAlpha) && IsAlphaBitmap(new Bitmap(inImg));
-            bool hasAlpha = HasFlag(flags, ImageFlags.HasAlpha) && IsAlphaBitmap(new Bitmap(inImg));
-
-            if (maxWidth + maxHeight != 0)
-            {
-                // Resize image - maintaining aspect ratio.
-                Size newSize = ResizeKeepAspect(inImg.Size, maxWidth, maxHeight);
-                if (newSize.Width * newSize.Height < inImg.Width * inImg.Height)
-                {
-                    var newImage = new Bitmap(inImg, newSize);
-                    var graphic = Graphics.FromImage(newImage);
-                    int xPos = 0;
-                    int yPos = 0;
-                    graphic.Clear(Color.Transparent);
-                    graphic.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    graphic.SmoothingMode = SmoothingMode.HighQuality;
-                    graphic.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                    graphic.CompositingQuality = CompositingQuality.HighQuality;
-                    graphic.DrawImage(inImg, xPos, yPos, newSize.Width, newSize.Height);
-                    graphic.Dispose();
-                    
-#if false
-                    // Hack to set image format.
-                    using (MemoryStream ms = new MemoryStream())
-                    {
-                        // ########## Crashes
-                        // Crashes if using input format and it is jpeg
-                        // For now - force type to png.
-                        ImageFormat imgFmt = ImageFormat.Png;   
-                        newImage.Save(ms, imgFmt);
-                        ms.Position = 0;
-                        inImg = Bitmap.FromStream(ms);
-                    }
-#else
-                    inImg = newImage;
-#endif
-                }     
-            }
-
-            if (optImageFmt != null)
-            {
-                optImageFmt = inFmt;
-                int b64Length = ImageToBase64(inImg, optImageFmt).Length;
-
-#if false
-                if (!ImageFormat.Bmp.Equals(inImg.RawFormat))
-                {
-                    int newB64Len = ImageToBase64(inImg, ImageFormat.Bmp).Length;
-                    if (newB64Len < b64Length)
-                    {
-                        b64Length = newB64Len;
-                        optImageFmt = ImageFormat.Bmp;
-                    }
-                }
-               
-#endif
-                if (!ImageFormat.Jpeg.Equals(inImg.RawFormat) && !hasAlpha)
-                {
-                    // EncoderParameters encoderParameters = new EncoderParameters(1);
-                    // encoderParameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 0L);
-                    // ImageCodecInfo  jpgCodec = 
-                    //     Array.Find( ImageCodecInfo.GetImageEncoders(), p => p.FormatID == ImageFormat.Jpeg.Guid);
-                    int newB64Len = ImageToBase64(inImg, ImageFormat.Jpeg).Length;
-                    if (newB64Len < b64Length)
-                    {
-                        b64Length = newB64Len;
-                        optImageFmt = ImageFormat.Jpeg;
-                    }
-                }
-                if (!ImageFormat.Png.Equals(inImg.RawFormat))
-                {
-                    int newB64Len = ImageToBase64(inImg, ImageFormat.Png).Length;
-                    if (newB64Len < b64Length)
-                    {
-                        b64Length = newB64Len;
-                        optImageFmt = ImageFormat.Png;
-                    }
-                }
-                if (!ImageFormat.Gif.Equals(inImg.RawFormat) && !hasAlpha)
-                {
-                    int newB64Len = ImageToBase64(inImg, ImageFormat.Gif).Length;
-                    if (newB64Len < b64Length)
-                    {
-                        b64Length = newB64Len;
-                        optImageFmt = ImageFormat.Gif;
-                    }
-                }
-#if false
-                if (!ImageFormat.Tiff.Equals(inImg.RawFormat))
-                {
-                    int newB64Len = ImageToBase64(inImg, ImageFormat.Tiff).Length;
-                      if (newB64Len < b64Length)
-                      {
-                          b64Length = newB64Len;
-                          optImageFmt = ImageFormat.Tiff;
-                      }
-                }
-#endif
-            }
-
-            return inImg;
-        }
-
-        /// <summary>
-        /// Return build (compile) date
-        ///    * First looks for BuildDate.txt file set as pre-build event
-        ///    * Else computes time from assembly version "*"
-        /// </summary>
-        private static DateTime GetBuildDateTime()
-        {
-            // DateTime now = DateTime.Now;
-            try
-            {
-                Assembly a = Assembly.GetExecutingAssembly();
-                StreamReader txtReader = new StreamReader(a.GetManifestResourceStream("InlineHtmlImages_NS.BuildDate.txt"));
-                string txt = txtReader.ReadLine();
-                // Parse windows date string: Mon 10/27/2014
-                DateTime buildDT = DateTime.Parse(txt);
-                return buildDT;
-            }
-            catch 
-            {
-            }
-
-            var version = Assembly.GetEntryAssembly().GetName().Version;
-            var buildDateTime = new DateTime(2000, 1, 1).Add(new TimeSpan(
-            TimeSpan.TicksPerDay * version.Build + // days since 1 January 2000
-            TimeSpan.TicksPerSecond * 2 * version.Revision)); // seconds since midnight, (multiply by 2 to get original)
-            return buildDateTime;
-        }
-
-        /// <summary>
-        /// Return Program Title banner.
-        /// </summary>
-        public static  string GetTitle()
-        {
-            DateTime buildDateTime = GetBuildDateTime();
-            Assembly assembly = Assembly.GetExecutingAssembly();
-            Version version = assembly.GetName().Version;
-            string titleStr = string.Format("%0eInlineHtmlImages v{0}.{1}\n Build:%0f  {2:d}\n %0eAuthor:%0f Dennis Lang\n %0eWeb:%0f    landenlabs.com", 
-                version.Major, version.Minor, buildDateTime);
-            return titleStr;
-        }
-
-        /// <summary>
-        /// Return image type (extension) from ImageFormat.
-        /// </summary>
-        const string sUnknownImageType = "unk";
-        private static string GetImageType(ImageFormat imageFormat) 
-        {
-            if (ImageFormat.Bmp.Equals(imageFormat))
-                return "bmp";
-            else if (ImageFormat.Jpeg.Equals(imageFormat))
-                return "jpg";
-            else if (ImageFormat.Png.Equals(imageFormat))
-                return "png";
-            else if (ImageFormat.Gif.Equals(imageFormat))
-                return "gif";
-            else if (ImageFormat.Tiff.Equals(imageFormat))
-                return "tiff";
-            else if (ImageFormat.Wmf.Equals(imageFormat))
-                return "wmf";
-
-            return sUnknownImageType;
-        }
-
-        /// <summary>
-        /// Return true if str matches any of the patterns in matchList
-        /// </summary>
-        /// <param name="str"></param>
-        /// <param name="matchList"></param>
-        /// <returns></returns>
-        private static bool Matches(string str, List<string> matchList)
-        {
-            if (null != matchList)
-            foreach (string matStr in matchList)
-            {
-                if (str.Equals(matStr))
-                    return true;
-                // Convert *.png to .*\.png
-                string regPat = matStr.Replace(".", @"\.").Replace("?", ".").Replace("*", ".*");
-                if (Regex.Match(str, matStr, RegexOptions.IgnoreCase).Success)
-                    return true;
-            }
-
-            return false;
-        }
-
-        /// <summary>
-        /// EncodeImagesInHTML - method to encode (embed) images in HTML.
-        /// Change img and background-image from referencing an external image
-        /// to using an encoded base64 data stream.
-        /// </summary>
-  
-        // Change:
-        //      <img alt="Layout.png" src="Layout.png">
-        //      background-image: url("bg512.png"); 
-        // To:
-        //
-        //  <img alt="Layout.png" src="data:image/png;base64,
-        //  iVBORw0KGgoAAAANSUhEUgAAAyoAAAItCAMAAADhZX75AAAAAXNSR0IArs4c6QAAAARnQU1BAACx
-        //  ...
-        //  Ay+c0HNURhcv/v/HlI9ftYoZ9wAAAABJRU5ErkJggg==">
-        //
-        //    background-image: url("data:image/png;base64,xxxxxxx==");
-        //
-
-        public int EncodeImagesInHTML(string inFile, string outFile, List<string> excludeList, bool addAlt, bool optizeImage)
-        {
-
-            try
-            {
-                ConWriter.ColorizeLine("\n\n" + ConvertHtml.GetTitle() + "\n Encode\n");
-
-                TextReader reader = File.OpenText(inFile);
-                string text = reader.ReadToEnd();
-
-                TextWriter writer = CreateWriter(outFile);
-
-                string dir = Path.GetDirectoryName(inFile);
-                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
-                {
-                    Directory.SetCurrentDirectory(dir);
-                    inFile = Path.GetFileName(inFile);
-                }
-
-
-                Image bmp;
-                String imageB64str;
-                int lastPos = 0;
-                int imageB64SizeTotal = 0;
-                int imageCnt = 0;
-
-                Match mImg, mAlt, mWidth, mHeight;
-                string prefix = "";
-                const string urlImage = "url(\"data:image/png;base64,";
-                const string srcImage = "src=\"data:image/png;base64,\n";
-
-                foreach (Match match in imagePat.Matches(text))
-                {
-                    mAlt = mWidth = mHeight = null;
-
-                    int pos = match.Index;
-                    string imgStr = text.Substring(pos, match.Length);
-                    switch (char.ToLower(imgStr[0]))
-                    {
-                    case 'i':   // background-image: url(foo.png);
-                        mImg = imageUrlPat.Match(imgStr);
-                        prefix = urlImage;
-                        break;
-                    case '<':   // <img src="foo.png">
-                        mImg = imageSrcPat.Match(imgStr);
-                        mAlt = imageAltPat.Match(imgStr);
-                        mWidth = imageWidthPat.Match(imgStr);
-                        mHeight = imageHeightPat.Match(imgStr);
-                        prefix = srcImage; 
-                        break;
-                    default:
-                        mImg = null;
-                        break;
-                    }
-
-                    bool dataReplaced = false;
-                    if (mImg != null && mImg.Groups.Count == 2)
-                    {
-                        string imagePath = mImg.Groups[1].Value.Trim().Replace("'", "").Replace("\"", "");
-
-                        // Encored already encoded images.
-                        if (!imagePath.Contains("base64"))
-                        {
-                            if (Matches(imagePath, excludeList))
-                                Console.WriteLine("Image excluded:" + imagePath);
-                            else if (!File.Exists(imagePath))
-                                Console.WriteLine("Image missing:" + imagePath);
-                            else
-                            {
-                                try
-                                {
-                                    string imageAlt = GetMatch(mAlt, 1);
-                                    string imageWidth = GetMatch(mWidth, 1);
-                                    string imageHeight = GetMatch(mHeight, 1);
-                                    int useWidth = 0, useHeight = 0;
-                                    int.TryParse(imageWidth, out useWidth);
-                                    int.TryParse(imageHeight, out useHeight);
-
-                                    bmp =  Bitmap.FromFile(imagePath, true);
-                                    ImageFormat optImgFmt = bmp.RawFormat;
-                                    bmp = ResizeAndOptimizeImage(bmp, useWidth, useHeight, ref optImgFmt);
-                                    ImageFormat imgFmt = optizeImage ? optImgFmt : bmp.RawFormat;
-                                    imageB64str = ImageToBase64(bmp, imgFmt);
-                                    string fmtType = GetImageType(imgFmt);
-                                    Console.WriteLine(string.Format("  {0}  {1,9:N0} {2} {3}", GetImageDimStr(bmp), imageB64str.Length, fmtType, imagePath));
-
-                                    imageB64SizeTotal += imageB64str.Length;
-                                    imageCnt++;
-
-                                    writer.Write(text.Substring(lastPos, pos - lastPos));
-                                    writer.Write(imgStr.Substring(0, mImg.Index));
-                                    writer.Write(prefix);
-                                    writer.Write(imageB64str);
-                                    if (addAlt && prefix == srcImage && string.IsNullOrEmpty(imageAlt))
-                                        writer.Write(string.Format("\" alt='{0}' ", Path.GetFileName(imagePath)));
-                                    else
-                                        writer.Write("\" ");
-
-                                    lastPos = pos + mImg.Index + mImg.Length;
-                                    // lastPos = pos + imgStr.Length;
-
-                                    string s1 = mImg.Value;
-                                    int n1 = mImg.Length;
-                                    dataReplaced = true;
-                                }
-                                catch (Exception ex1)
-                                {
-                                    ConWriter.ColorizeLine("%0c" + ex1.Message + "%0f");
-                                }
-                            }
-                        }
-                    }
-
-                    if (!dataReplaced)
-                    {
-                        writer.Write(text.Substring(lastPos, pos - lastPos));
-                        lastPos = pos;
-                    }
-                }
-
-                writer.Write(text.Substring(lastPos, text.Length - lastPos));
-                writer.Close();
-                ConWriter.ColorizeLine(string.Format("%0eEncoded #Images:{0:N0}   #Base64Bytes:{1:N0} %0f", imageCnt, imageB64SizeTotal));
-            }
-            catch (Exception ex)
-            {
-                // Console.WriteLine(ex.Message);
-                ConWriter.ColorizeLine("%0c" + ex.Message + "%0f");
-            }
-           
-            return 0;
-        }
-
-
-        /// <summary>
-        /// ExtractImagesInHTML - method to decode (extract) encoded images from HTML.
-        /// Change img and background-image base64 data streams back to external
-        /// image references. 
-        /// </summary>
-        
-        // Change:
-        //  <img alt="Layout.png" src="data:image/png;base64,
-        //  iVBORw0KGgoAAAANSUhEUgAAAyoAAAItCAMAAADhZX75AAAAAXNSR0IArs4c6QAAAARnQU1BAACx
-        //  ...
-        //  Ay+c0HNURhcv/v/HlI9ftYoZ9wAAAABJRU5ErkJggg==">
-        //
-        //  or
-        //    background-image: url("data:image/png;base64,xxxxxxx==");
-        //
-        // To:
-        //      <img alt="Layout.png" src="Layout.png">
-        //  or
-        //      background-image: url("bg512.png"); 
-     
-        public int ExtractImagesInHTML(string inFile, string outFile)
-        {
-            string imageBase = "cnvimage{0}.png";
+            string outDir = Path.GetDirectoryName(Path.GetFullPath(outFile))!;
             int imageNum = 100;
+            int imageB64SizeTotal = 0, imageCnt = 0, errorCnt = 0;
 
-            try
+            WriteOutput(outFile, writer =>
             {
-                ConWriter.ColorizeLine("\n\n" + ConvertHtml.GetTitle() + "\n Extract\n");
-
-                TextReader reader = File.OpenText(inFile);
-                string text = reader.ReadToEnd();
-
-                TextWriter writer = CreateWriter(outFile);
-
-                string dir = Path.GetDirectoryName(inFile);
-                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
-                {
-                    Directory.SetCurrentDirectory(dir);
-                    inFile = Path.GetFileName(inFile);
-                }
-
-                // Image bmp;
                 int lastPos = 0;
-                int imageB64SizeTotal = 0;
-                int imageCnt = 0;
-                Match mImg, mAlt, mWidth, mHeight;
-                string prefix = "";
-                char separator1 = ',';
-                char separator2 =  char.MinValue;
-
-                foreach (Match match in imagePat.Matches(text))
+                foreach (ImageRef r in FindImageRefs(text))
                 {
-                    mAlt = mWidth = mHeight = null;
-                    int pos = match.Index;
-                    string imgStr = text.Substring(pos, match.Length);
-                    switch (char.ToLower(imgStr[0]))
+                    // Ignore non-encoded images
+                    if (!r.IsData)
+                        continue;
+
+                    string imageName = $"cnvimage{imageNum++}.png";
+                    if (!TrySplitDataUri(r.Data, out _, out string imageBase64))
                     {
-                    case 'i':   // background-image: url(foo.png);
-                        mImg = imageUrlPat.Match(imgStr);
-                        prefix = "url(\"";
-                        separator2 = char.MinValue;
-                        break;
-                    case '<':
-                        mImg = imageSrcPat.Match(imgStr);
-                        mAlt = imageAltPat.Match(imgStr);
-                        mWidth = imageWidthPat.Match(imgStr);
-                        mHeight = imageHeightPat.Match(imgStr);
-                        prefix = "src=\"";
-                        separator2 = '\n';
-                        break;
-                    default:
-                        mImg = null;
-                        break;
+                        Console.WriteLine("Skipped non-base64 data uri: " + r.Data[..Math.Min(40, r.Data.Length)]);
+                        continue;
                     }
 
-                    bool dataReplaced = false;
-                    if (mImg != null && mImg.Groups.Count == 2)
+                    try
                     {
-                        string imageData = mImg.Groups[1].Value.Trim().Replace("'", "").Replace("\"", "");
+                        string imagePath = Path.Combine(outDir, imageName);
+                        ThrowIfExists(imagePath);
+                        using Image image = Base64ToImage(imageBase64);
+                        image.Save(imagePath, ImageFormat.Png);
+                        Console.WriteLine($"  {GetImageDimStr(image)}  {imageBase64.Length,9:N0} {imageName}");
 
-                        // Ignore non-encoded images
-                        if (imageData.StartsWith("data"))
-                        {
-                            string imageName = string.Format(imageBase, imageNum++);
-                            int sepIdx = imageData.IndexOf(separator1);
-                            if (separator2 != char.MinValue && imageData[sepIdx + 1] == separator2)
-                                sepIdx++;
+                        imageB64SizeTotal += imageBase64.Length;
+                        imageCnt++;
 
-                            string imageBase64 = imageData.Substring(sepIdx + 1);
-                            try
-                            {
-                                // bmp = Bitmap.FromFile(imagePath);
-                                Image image = Base64ToImage(imageBase64);
-                                ThrowIfExists(imageName);
-                                image.Save(imageName, System.Drawing.Imaging.ImageFormat.Png);
-                                Console.WriteLine(string.Format("  {0}  {1,9:N0} {2}", GetImageDimStr(image), imageBase64.Length, imageName));
-
-                                imageB64SizeTotal += imageBase64.Length;
-                                imageCnt++;
-
-                                writer.Write(text.Substring(lastPos, pos - lastPos));
-                                writer.Write(imgStr.Substring(0, mImg.Index));
-                                writer.Write(prefix);
-                                writer.Write(imageName);
-                                writer.Write("\" ");
-
-                                // lastPos = pos + imgStr.Length;
-                                lastPos = pos + mImg.Index + mImg.Length;
-                                dataReplaced = true;
-                            }
-                            catch (Exception ex1)
-                            {
-                                ConWriter.ColorizeLine("%0c" + ex1.Message + "%0f");
-                            }
-                        }
+                        writer.Write(text.AsSpan(lastPos, r.ValueStart - lastPos));
+                        writer.Write(r.Kind == RefKind.Img ? "src=\"" : "url(\"");
+                        writer.Write(imageName);
+                        writer.Write("\" ");
+                        lastPos = r.ValueEnd;
                     }
-
-                    if (!dataReplaced)
+                    catch (Exception ex) when (ex is IOException or FormatException or ArgumentException or OutOfMemoryException or ExternalException)
                     {
-                        writer.Write(text.Substring(lastPos, pos - lastPos));
-                        lastPos = pos;
+                        errorCnt++;
+                        ReportError(ex);
                     }
                 }
+                writer.Write(text.AsSpan(lastPos));
+            });
 
-                writer.Write(text.Substring(lastPos, text.Length - lastPos));
-                writer.Close();
-                ConWriter.ColorizeLine(string.Format("%0eExtracted #Images:{0:N0}   #Base64Bytes:{1:N0} %0f", imageCnt, imageB64SizeTotal));
-            }
-            catch (Exception ex)
-            {
-                // Console.WriteLine(ex.Message);
-                ConWriter.ColorizeLine("%0c" + ex.Message + "%0f");
-            }
-
-            return 0;
+            ConWriter.ColorizeLine($"%0eExtracted #Images:{imageCnt:N0}   #Base64Bytes:{imageB64SizeTotal:N0} %0f");
+            return errorCnt == 0 ? 0 : 1;
         }
-
-        /// <summary>
-        /// Report summary of images (encoded or regular) in html file.
-        /// </summary>
-        /// <param name="inFile">Input html to examine for images. </param>
-        /// <returns>0</returns>
-        public int SummaryOfImagesInHTML(string inFile)
+        catch (Exception ex)
         {
-            try
-            {
-                ConWriter.ColorizeLine("\n\n" + ConvertHtml.GetTitle() + "\n Summary\n");
-
-                TextReader reader = File.OpenText(inFile);
-                string text = reader.ReadToEnd();
-
-                string dir = Path.GetDirectoryName(inFile);
-                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
-                {
-                    Directory.SetCurrentDirectory(dir);
-                    inFile = Path.GetFileName(inFile);
-                }
-
-                Console.WriteLine(inFile);
-
-                Image bmp;
-                String imageB64str;
-                int imageB64SizeTotal = 0;
-                int encodedImageCnt = 0;
-                int rawImageCnt = 0;
-                Match mImg, mAlt, mHeight, mWidth;
-                char separator1 = ',';
-                char separator2 =  char.MinValue;
-
-
-                Dictionary<ImageInfo, List<ImageUse>> imageCntDic = new Dictionary<ImageInfo, List<ImageUse>>();
-
-                foreach (Match match in imagePat.Matches(text))
-                {
-                    mAlt = mHeight = mWidth = null;
-                    int pos = match.Index;
-                    string imgStr = text.Substring(pos, match.Length);
-                    switch (char.ToLower(imgStr[0]))
-                    {
-                    case 'i':   // background-image: url(foo.png);
-                        mImg = imageUrlPat.Match(imgStr);
-                        separator2 = char.MinValue;
-                        break;
-                    case '<':
-                        mImg = imageSrcPat.Match(imgStr);
-                        mAlt = imageAltPat.Match(imgStr);
-                        mWidth = imageWidthPat.Match(imgStr);
-                        mHeight = imageHeightPat.Match(imgStr);
-                        separator2 = '\n';
-                        break;
-                    default:
-                        mImg = null;
-                        break;
-                    }
-
-                    if (mImg != null && mImg.Groups.Count == 2)
-                    {
-                        string imageData = mImg.Groups[1].Value.Trim().Replace("'", "").Replace("\"", "");
-
-                        if (imageData.StartsWith("data"))
-                        {
-                            int sepIdx = imageData.IndexOf(separator1);
-                            if (separator2 != char.MinValue && imageData[sepIdx + 1] == separator2)
-                                sepIdx++;
-
-                            string imageBase64 = imageData.Substring(sepIdx + 1);
-                            try
-                            {
-                                Image image = Base64ToImage(imageBase64);
-                                string pixType = image.PixelFormat.ToString();
-
-                                Console.WriteLine(string.Format("  {0,3:N0}# Encoded {1}  Length(Base64):{2,9:N0} {3,20} {4}",
-                                    ++encodedImageCnt, GetImageDimStr(image), imageBase64.Length, pixType, imageData.Substring(0, sepIdx)));
-
-                                imageB64SizeTotal += imageBase64.Length;
-                            }
-                            catch (Exception ex1)
-                            {
-                                ConWriter.ColorizeLine("%0c" + ex1.Message + "%0f");
-                            }
-                        }
-                        else
-                        {
-                            string imageAlt = GetMatch(mAlt, 1);
-                            string imageWidth = GetMatch(mWidth, 1);
-                            string imageHeight = GetMatch(mHeight, 1);
-
-                            try
-                            {
-                                bmp = Bitmap.FromFile(imageData);
-                                string pixType = bmp.PixelFormat.ToString();
-                                string fmtType = GetImageType(bmp.RawFormat);
-
-                                imageB64str = ImageToBase64(bmp, bmp.RawFormat);
-#if false
-                                Console.WriteLine(string.Format("  {0,3:N0}#   Image {1}  Length(Base64):{2,9:N0} {3,20} {4} {5}",
-                                     rawImageCnt, GetImageDimStr(bmp), imageB64str.Length, pixType, fmtType, imageData));
-#else
-                                ImageInfo imageInfo = new ImageInfo()
-                                {
-                                    name = imageData,  fType = fmtType, pType = pixType,
-                                    width = bmp.Width,  height = bmp.Height, depth = GetImageDepth(bmp),
-                                    byteCnt = imageB64str.Length
-                                };
-                                ImageUse imageUse = new ImageUse() { width = 0, height = 0 };
-                                int.TryParse(imageWidth, out imageUse.width);
-                                int.TryParse(imageHeight, out imageUse.height);
-                                
-                                if (!imageCntDic.ContainsKey(imageInfo))
-                                    imageCntDic[imageInfo] = new List<ImageUse>();
-                                imageCntDic[imageInfo].Add(imageUse);
-#endif
-                                rawImageCnt++;
-                                imageB64SizeTotal += imageB64str.Length;
-                            }
-                            catch (Exception ex1)
-                            {
-                                ConWriter.ColorizeLine("%0c" + ex1.Message + "%0f");
-                            }
-                        }
-                    }
-                }
-
-#if false
-#else
-                if (encodedImageCnt != 0)
-                    Console.WriteLine("");
-                int imageCnt = 0;
-                foreach (ImageInfo imageInfo in imageCntDic.Keys)
-                {
-                    Console.WriteLine(string.Format("  {0,3:N0}#   Image {1}  Length(Base64):{2,9:N0} {3,20} {4} {5}",
-                                   ++imageCnt, GetImageDimStr(imageInfo), imageInfo.byteCnt, imageInfo.pType, imageInfo.fType, imageInfo.name));
-                    foreach (ImageUse imageUse in imageCntDic[imageInfo])
-                    {
-                        if (imageUse.width != 0 && imageUse.height != 0)
-                            Console.WriteLine(string.Format("       Use Width:{0:N0}  Height:{1:N0}", imageUse.width, imageUse.height));
-                        else if (imageUse.width != 0)
-                            Console.WriteLine(string.Format("       Use Width:{0:N0}  Height:na", imageUse.width));
-                        else if (imageUse.height != 0)
-                            Console.WriteLine(string.Format("       Use Width:na   Height:{0:N0}", imageUse.height));
-                    }
-                }
-#endif
-                ConWriter.ColorizeLine(string.Format("%0eSummary Images #Native:{0:N0}   #Encoded:{1:N0}   #Base64Bytes:{2:N0} %0f", 
-                    rawImageCnt, encodedImageCnt, imageB64SizeTotal));
-            }
-            catch (Exception ex)
-            {
-                // Console.WriteLine("infile " + ex.Message);
-                ConWriter.ColorizeLine("infile %0c" + ex.Message + "%0f");
-            }
-
-            return 0;
+            ReportError(ex);
+            return 1;
         }
+    }
 
+    private sealed record ImageInfo(string Name, string FType, string PType, int Width, int Height, int Depth, int ByteCnt)
+    {
+        public List<(int Width, int Height)> Uses { get; } = [];
+    }
+
+    /// <summary>
+    /// Report summary of images (encoded or regular) in html file.
+    /// </summary>
+    /// <param name="inFile">Input html to examine for images. </param>
+    /// <returns>0 on success, 1 on any error.</returns>
+    public int SummaryOfImagesInHTML(string inFile)
+    {
+        ConWriter.ColorizeLine("\n\n" + GetTitle() + "\n Summary\n");
+        try
+        {
+            string text = File.ReadAllText(inFile);
+            string baseDir = Path.GetDirectoryName(Path.GetFullPath(inFile))!;
+            Console.WriteLine(Path.GetFileName(inFile));
+
+            int imageB64SizeTotal = 0, encodedImageCnt = 0, rawImageCnt = 0, errorCnt = 0;
+            var imageInfos = new Dictionary<string, ImageInfo>();
+            var imageOrder = new List<ImageInfo>();
+
+            foreach (ImageRef r in FindImageRefs(text))
+            {
+                try
+                {
+                    if (r.IsData)
+                    {
+                        if (!TrySplitDataUri(r.Data, out string header, out string imageBase64))
+                            continue;
+                        using Image image = Base64ToImage(imageBase64);
+                        Console.WriteLine($"  {++encodedImageCnt,3:N0}# Encoded {GetImageDimStr(image)}  Length(Base64):{imageBase64.Length,9:N0} {image.PixelFormat,20} {header}");
+                        imageB64SizeTotal += imageBase64.Length;
+                        continue;
+                    }
+
+                    if (!imageInfos.TryGetValue(r.Data, out ImageInfo? info))
+                    {
+                        string path = ResolveImagePath(baseDir, r.Data)
+                            ?? throw new FileNotFoundException("Image missing:" + r.Data);
+                        using Image bmp = LoadImage(path);
+                        info = new ImageInfo(r.Data, GetImageType(bmp.RawFormat) ?? "unk", bmp.PixelFormat.ToString(),
+                            bmp.Width, bmp.Height, Image.GetPixelFormatSize(bmp.PixelFormat),
+                            Base64Length(new FileInfo(path).Length));
+                        imageInfos.Add(r.Data, info);
+                        imageOrder.Add(info);
+                    }
+                    info.Uses.Add((r.Width, r.Height));
+                    rawImageCnt++;
+                    imageB64SizeTotal += info.ByteCnt;
+                }
+                catch (Exception ex) when (ex is IOException or FormatException or ArgumentException or OutOfMemoryException or ExternalException)
+                {
+                    // GDI+ throws OutOfMemoryException for unsupported / corrupt image files.
+                    errorCnt++;
+                    ReportError(ex);
+                }
+            }
+
+            if (encodedImageCnt != 0)
+                Console.WriteLine();
+            int imageCnt = 0;
+            foreach (ImageInfo info in imageOrder)
+            {
+                Console.WriteLine($"  {++imageCnt,3:N0}#   Image {GetImageDimStr(info.Width, info.Height, info.Depth)}  Length(Base64):{info.ByteCnt,9:N0} {info.PType,20} {info.FType} {info.Name}");
+                foreach (var (width, height) in info.Uses)
+                {
+                    if (width != 0 || height != 0)
+                        Console.WriteLine($"       Use Width:{(width != 0 ? width.ToString("N0") : "na")}  Height:{(height != 0 ? height.ToString("N0") : "na")}");
+                }
+            }
+
+            ConWriter.ColorizeLine($"%0eSummary Images #Native:{rawImageCnt:N0}   #Encoded:{encodedImageCnt:N0}   #Base64Bytes:{imageB64SizeTotal:N0} %0f");
+            return errorCnt == 0 ? 0 : 1;
+        }
+        catch (Exception ex)
+        {
+            ConWriter.ColorizeLine("infile %0c" + ConWriter.Esc(ex.Message) + "%0f");
+            return 1;
+        }
     }
 }
